@@ -38,8 +38,9 @@ py start.py
 
 | 文件 | 用途 |
 | --- | --- |
-| `start.py` | 主启动器（PySide6 GUI） |
-| `start_termux.py` | Termux / Android 版启动器 |
+| `start.py` | 主启动器（PySide6 GUI），只保留界面 / 平台逻辑 |
+| `start_termux.py` | Termux / Android 版启动器，复用同一套底层 |
+| `ntvector_core.py` | 共享底层：协议常量、加解密、令牌、错误分类、HTTP 封装、账号 / 房间 / 购买接口 |
 | `START_LAUNCHER.bat` | Windows 一键启动 |
 | `auth_template.json` | 认证请求模板（引擎版本、patch、设备信息占位） |
 | `message.json` | 客户端协议版本与 patch 校验值 |
