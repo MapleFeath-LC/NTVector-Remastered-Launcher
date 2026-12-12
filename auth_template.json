@@ -1,0 +1,10 @@
+{
+  "engine_version": "3.10.5.301327",
+  "extra_param": "extra",
+  "message": "3.10.5.301327393dfdf6f78831f80a7e6aa305b212273.10.6.301389c91713f56bbba226e4e8120c2d7a9ac42b3e7ca013bb30a74d822579860c042b43e1e349-6ce0-4675-be40-0e090a27177d",
+  "patch_version": "3.10.6.301389",
+  "pay_channel": "dashen_cloudgame",
+  "sa_data": "{\"app_channel\":\"netease\",\"app_ver\":\"3.10.6.301389\",\"core_num\":\"8\",\"cpu_digit\":\"64\",\"cpu_hz\":\"1228800\",\"cpu_name\":\"\",\"device_height\":\"2400\",\"device_model\":\"XIAOMI 2206123SC\",\"device_width\":\"1080\",\"disk\":\"\",\"emulator\":0,\"first_udid\":\"1af2ed8822114c87\",\"is_guest\":0,\"launcher_type\":\"PE_C++\",\"mac_addr\":\"02:00:00:00:00:00\",\"network\":\"CHANNEL_UNKNOW\",\"os_name\":\"android\",\"os_ver\":\"14\",\"ram\":\"11732287488\",\"rom\":\"240509759488\",\"root\":false,\"sdk_ver\":\"5.16.0\",\"start_type\":\"default\",\"tdid\":\"\",\"udid\":\"1af2ed8822114c87\"}\n",
+  "seed": "43e1e349-6ce0-4675-be40-0e090a27177d",
+  "sign": "SZzhBwk3rSsJJyxPkdRqew=="
+}

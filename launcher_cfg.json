@@ -1,0 +1,15 @@
+{
+  "mode": "联机大厅",
+  "host": {
+    "room_name": "",
+    "room_password": "000000",
+    "capacity": 10,
+    "game_version": "1.21.130.0",
+    "mode": "桥接模式（原样转发）",
+    "bridge_host": "127.0.0.1",
+    "bridge_port": 25565,
+    "forward_mode": "auto",
+    "forward_delay_seconds": 0,
+    "fake_world_seconds": 0
+  }
+}

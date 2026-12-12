@@ -1,0 +1,22 @@
+{
+  "AppVersion": "1.2.2",
+  "ProgramVersion": "1.3.5",
+  "LoginMode": "PE",
+  "Settings": {
+    "SkinImagePath": "steve.png",
+    "SkinModelPath": "model.json",
+    "ScriptMcp": false,
+    "LaunchArgs": "",
+    "ShowLog": false
+  },
+  "VictorToken": "",
+  "MpayDeviceInfo": "",
+  "PeUdid": "",
+  "Account": {
+    "Token": "",
+    "UserId": "",
+    "Nickname": "",
+    "Avatar": "",
+    "SauthJson": ""
+  }
+}
