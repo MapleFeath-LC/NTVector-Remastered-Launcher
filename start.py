@@ -251,26 +251,207 @@ def http_decrypt(enc: bytes) -> bytes:
             break
     return dec[:len(dec)-pad_len][:-16]
 
+# ==================== 接口错误与响应解析 ====================
+class ApiError(ValueError):
+    """接口层错误。
+
+    把「真的没搜到」「被限速」「凭证/参数错误」「网络/服务端错误」分开：
+    * code == 0 且列表为空  -> 调用方按「无结果」展示；
+    * code != 0             -> 服务器明确报错，不能当成「没搜到」；
+    * retryable             -> 限速 / 5xx / 超时，可原样重试。
+    """
+    def __init__(self, message: str, code: int = 0,
+                 retryable: bool = False, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+
+_RATE_LIMIT_HINTS = (
+    '频繁', '过快', '限速', '限流', '稍后', '稍候',
+    'too many', 'rate limit', 'throttl', 'try again later', 'busy',
+)
+_RETRYABLE_CODES = {408, 425, 429, 500, 502, 503, 504}
+
+
+def _resp_message(resp: Dict) -> str:
+    for key in ('message', 'msg', 'errmsg', 'error', 'err_msg'):
+        value = resp.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+def _resp_code(resp: Dict) -> int:
+    """code 可能是 int / "0" / "RATE_LIMIT"；非数字的未知码按 -1 处理，
+    绝不能因为解析失败就当成成功（那正是「限速被显示成没搜到」的根因）。"""
+    raw = resp.get('code', 0)
+    if raw is None or raw == '':
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _retry_after_seconds(resp: Dict) -> Optional[float]:
+    for key in ('retry_after', 'retry-after', 'wait', 'interval'):
+        try:
+            value = float(resp.get(key))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def _looks_rate_limited(code: int, message: str) -> bool:
+    if code in (429, 503):
+        return True
+    text = (message or '').lower()
+    return any(hint in text for hint in _RATE_LIMIT_HINTS)
+
+
+def _api_error(action: str, resp: Dict, code: Optional[int] = None) -> ApiError:
+    code = _resp_code(resp) if code is None else code
+    message = _resp_message(resp)
+    if _looks_rate_limited(code, message):
+        detail = message or f'HTTP {code}'
+        return ApiError(
+            f'{action}被服务器限速：{detail}，请稍后重试',
+            code=code, retryable=True, retry_after=_retry_after_seconds(resp))
+    detail = message or f'code={code}'
+    return ApiError(f'{action}失败：{detail}（code={code}）', code=code)
+
+
+def _ensure_ok(resp: Dict, action: str):
+    """统一检查业务码：code 缺失或为 0 才算成功。"""
+    code = _resp_code(resp)
+    if code != 0:
+        raise _api_error(action, resp, code)
+
+
+def _list_from(resp: Dict, action: str, *keys: str) -> list:
+    """从响应里取列表；先校验 code，再区分「列表缺失/为空」和「真错误」。
+
+    空列表是合法结果（确实没搜到），不再当成异常抛给界面。
+    但有些网关会把限速写成 code=0 + 空列表 + message=「请求过于频繁」，
+    这种必须按限速处理，否则又会被界面误报成「未找到」。
+    """
+    _ensure_ok(resp, action)
+    result = None
+    for key in keys:
+        if key not in resp:
+            continue
+        value = resp.get(key)
+        if value is None:
+            result = []
+        elif isinstance(value, list):
+            result = [item for item in value if isinstance(item, dict)]
+        else:
+            raise ApiError(f'{action}失败：响应字段 {key} 不是列表', code=0)
+        break
+    if result is None:
+        result = []
+    if not result:
+        message = _resp_message(resp)
+        if _looks_rate_limited(0, message):
+            raise _api_error(action, resp, 0)
+    return result
+
+
+def _with_retry(call, retries: int = 1):
+    """对可重试错误（限速/5xx/超时）做有限重试；Retry-After 太长时直接上抛。"""
+    for attempt in range(retries + 1):
+        try:
+            return call()
+        except ApiError as e:
+            if not e.retryable or attempt >= retries:
+                raise
+            wait = e.retry_after if e.retry_after is not None else 2.0 * (attempt + 1)
+            if wait > 8:
+                raise
+            time.sleep(wait)
+
+
+def _request(session: requests.Session, method: str, url: str, data=None,
+             headers: Optional[Dict] = None):
+    """统一处理网络/HTTP 层错误，并保留服务端给出的限速线索。"""
+    session.verify = False          # 绕过 SSL 证书验证
+    try:
+        resp = session.request(method, url, data=data,
+                               headers=headers or {}, timeout=30)
+    except requests.Timeout as e:
+        raise ApiError(f'请求超时：{e}', retryable=True)
+    except requests.RequestException as e:
+        raise ApiError(f'网络请求失败：{e}', retryable=True)
+
+    status = resp.status_code
+    if status == 429 or status >= 500:
+        body = {}
+        try:
+            body = resp.json()
+        except ValueError:
+            pass
+        retry_after = None
+        try:
+            retry_after = float(resp.headers.get('Retry-After'))
+        except (TypeError, ValueError):
+            pass
+        detail = _resp_message(body) or f'HTTP {status}'
+        raise ApiError(f'服务器限速/不可用：{detail}，请稍后重试',
+                       code=status, retryable=True, retry_after=retry_after)
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as e:
+        raise ApiError(f'HTTP {status}：{e}', code=status,
+                       retryable=status in _RETRYABLE_CODES)
+    return resp
+
+
+def _post(session: requests.Session, url: str, data, headers: Optional[Dict] = None):
+    return _request(session, 'POST', url, data, headers)
+
+
 # ==================== 修改点：添加 verify=False ====================
 def _request_json(url: str, body: str = "", headers: Optional[Dict] = None,
                   session: Optional[requests.Session] = None) -> Dict:
     session = session or requests.Session()
-    session.verify = False          # 绕过 SSL 证书验证
-    headers = headers or {}
-    resp = session.post(url, data=body, headers=headers, timeout=30)
-    resp.raise_for_status()
-    return json.loads(resp.text)
+    resp = _post(session, url, body, headers)
+    try:
+        data = resp.json()
+    except ValueError:
+        # 网关维护页 / 空响应 / HTML 错误页：给出可读原因，不当成「没搜到」。
+        raise ApiError(f'服务器返回非 JSON（HTTP {resp.status_code}）', retryable=True)
+    if not isinstance(data, dict):
+        raise ApiError('服务器响应格式异常：顶层不是对象')
+    return data
+
+def _get_json(url: str, session: Optional[requests.Session] = None,
+              headers: Optional[Dict] = None) -> Any:
+    session = session or requests.Session()
+    resp = _request(session, 'GET', url, None, headers)
+    try:
+        return resp.json()
+    except ValueError:
+        raise ApiError(f'服务器返回非 JSON（HTTP {resp.status_code}）', retryable=True)
 
 def _encrypted_request(url: str, data: Dict, session: Optional[requests.Session] = None) -> Dict:
     session = session or requests.Session()
-    session.verify = False          # 绕过 SSL 证书验证
     plain = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
     enc = http_encrypt(plain).hex()
-    resp = session.post(url, data=enc, timeout=30)
-    resp.raise_for_status()
-    dec = http_decrypt(bytes.fromhex(resp.text.strip()))
-    json_str = extract_json(dec.decode(errors='ignore'))
-    return json.loads(json_str)
+    resp = _post(session, url, enc)
+    try:
+        dec = http_decrypt(bytes.fromhex(resp.text.strip()))
+        json_str = extract_json(dec.decode(errors='ignore'))
+        payload = json.loads(json_str)
+    except (ValueError, TypeError) as e:
+        raise ApiError(f'认证响应解析失败：{e}')
+    if not isinstance(payload, dict):
+        raise ApiError('认证响应格式异常：顶层不是对象')
+    return payload
 
 # ==================== API 函数 ====================
 def load_auth() -> Tuple[Dict, str]:
@@ -350,10 +531,7 @@ def do_loginOut(user: str, token: str, session: requests.Session) -> str:
     dy = calc_token("/authentication/delete", body_str, token)
     headers = {'user-id': user, 'user-token': dy}
     resp = _request_json(url, body_str, headers, session)
-    code = resp.get('code', 10)
-    if code != 0:
-        message = resp.get('message', '')
-        raise ValueError(str(message))
+    _ensure_ok(resp, "退出登录")
     return True
 
 def fetch_user(eid: str, token: str, session: requests.Session) -> str:
@@ -361,9 +539,10 @@ def fetch_user(eid: str, token: str, session: requests.Session) -> str:
     dy = calc_token("/pe-user-detail/get", "{}", token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, "{}", headers, session)
+    _ensure_ok(resp, "获取玩家信息")
     name = resp.get('entity', {}).get('name')
     if not name:
-        raise ValueError("获取玩家名称失败")
+        raise ApiError(f"获取玩家名称失败：{_resp_message(resp) or '响应缺少 entity.name'}")
     return name
 
 def search_rental(eid: str, token: str, keyword: str, session: requests.Session) -> list:
@@ -373,7 +552,7 @@ def search_rental(eid: str, token: str, keyword: str, session: requests.Session)
     dy = calc_token("/rental-server/query/search-by-name", body_str, token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, body_str, headers, session)
-    return resp.get('entities', [])
+    return _list_from(resp, "搜索租赁服", 'entities', 'servers', 'list')
 
 def enter_rental(eid: str, token: str, server_id: str, pwd: str, session: requests.Session) -> Tuple[str, int]:
     body = {"server_id": server_id, "pwd": pwd}
@@ -382,14 +561,14 @@ def enter_rental(eid: str, token: str, server_id: str, pwd: str, session: reques
     dy = calc_token("/rental-server-world-enter/get", body_str, token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, body_str, headers, session)
+    _ensure_ok(resp, "进入租赁服")
     ent = resp.get('entity')
     if not ent:
-        message = resp.get('message')
-        raise ValueError(str(message))
+        raise ApiError(f"进入租赁服失败：{_resp_message(resp) or '响应缺少 entity'}")
     host = ent.get('mcserver_host')
     port = ent.get('mcserver_port')
     if not host or not port:
-        raise ValueError("服务器地址缺失")
+        raise ApiError("进入租赁服失败：服务器地址缺失")
     return host, int(port)
 
 def search_lobby(eid: str, token: str, keyword: str, session: requests.Session) -> list:
@@ -399,7 +578,7 @@ def search_lobby(eid: str, token: str, keyword: str, session: requests.Session) 
     dy = calc_token("/online-lobby-room/query/search-by-name-v2", body_str, token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, body_str, headers, session)
-    return resp.get('entities', [])
+    return _list_from(resp, "搜索联机大厅", 'entities', 'rooms', 'list')
 
 def enter_lobby_room(eid: str, token: str, room_id: str, pwd: str, session: requests.Session) -> None:
     body = {"password": pwd, "room_id": room_id, "lobby_manifest_version": "", "check_visibilily": 1}
@@ -408,8 +587,7 @@ def enter_lobby_room(eid: str, token: str, room_id: str, pwd: str, session: requ
     dy = calc_token("/online-lobby-room-enter", body_str, token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, body_str, headers, session)
-    if resp.get('code') != 0:
-        raise ValueError(f"进入房间失败: {resp.get('message')}")
+    _ensure_ok(resp, "进入联机大厅房间")
 
 def leave_lobby_room(eid: str, token: str, room_id: str, session: requests.Session) -> None:
     body = {"room_id": room_id, "team_quit": False}
@@ -418,8 +596,7 @@ def leave_lobby_room(eid: str, token: str, room_id: str, session: requests.Sessi
     dy = calc_token("/online-lobby-room-enter/leave-room", body_str, token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, body_str, headers, session)
-    if resp.get('code') != 0:
-        raise ValueError(f"离开房间失败: {resp.get('message')}")
+    _ensure_ok(resp, "离开联机大厅房间")
 
 def get_lobby_game(eid: str, token: str, session: requests.Session) -> Tuple[str, int]:
     url = WEB_SERVER_URL + "/online-lobby-game-enter"
@@ -427,13 +604,14 @@ def get_lobby_game(eid: str, token: str, session: requests.Session) -> Tuple[str
     dy = calc_token("/online-lobby-game-enter", body, token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, body, headers, session)
+    _ensure_ok(resp, "获取游戏服务器信息")
     ent = resp.get('entity')
     if not ent:
-        raise ValueError("获取游戏服务器信息失败")
+        raise ApiError(f"获取游戏服务器信息失败：{_resp_message(resp) or '响应缺少 entity'}")
     host = ent.get('server_host') or ent.get('cmcc_server_host') or ent.get('ctcc_server_host') or ent.get('cucc_server_host')
     port = ent.get('server_port') or ent.get('cmcc_server_port') or ent.get('ctcc_server_port') or ent.get('cucc_server_port')
     if not host or not port:
-        raise ValueError("服务器地址缺失")
+        raise ApiError("获取游戏服务器信息失败：服务器地址缺失")
     return host, int(port)
 
 def launch_game(tmpl: Dict, user_name: str, eid: str, token: str, server_id: str,
@@ -489,18 +667,15 @@ def query_tan_rooms(eid: str, keyword: str, session: requests.Session) -> list:
         'Content-Type': 'application/json',
     }
     resp = _request_json(TAN_TRANSFER_URL + "/room-with-name", body, headers, session)
-    code = resp.get('code', 0)
-    if code != 0:
-        raise ValueError(f"查询房间失败: {resp.get('message') or code}")
-    rooms = resp.get('list') or []
-    if not rooms:
-        raise ValueError(f"房间不存在或不可见: {keyword}")
-    return rooms
+    # code != 0 = 服务器明确报错（含限速）；code == 0 + 空列表 = 真的没搜到。
+    return _list_from(resp, "查询本地联机房间", 'list', 'rooms', 'entities')
 
 
 def fetch_tan_room_info(eid: str, token: str, room_id: str, session: requests.Session) -> Dict:
     """查询本地联机房间信息（等价于 C++ 里原来的 /room-with-name 请求）。"""
     rooms = query_tan_rooms(eid, room_id, session)
+    if not rooms:
+        raise ApiError(f'房间不存在或不可见：{room_id}')
 
     target = None
     for item in rooms:
@@ -721,11 +896,10 @@ def fetch_tan_transfer_servers(srv: int, session: requests.Session) -> Tuple[lis
     密码错误 / 人数已满 / 房间未登记等判定都由服务端 enter 响应给出。
     """
     _tan_status('transfer-server', f'srv={srv}')
-    resp = session.get(TAN_UPDATE_URL + "/transferserver_obt_new.list", timeout=20, verify=False)
-    resp.raise_for_status()
-    entries = resp.json()
+    resp_entries = _get_json(TAN_UPDATE_URL + "/transferserver_obt_new.list", session)
+    entries = resp_entries.get('list') if isinstance(resp_entries, dict) else resp_entries
     if not isinstance(entries, list) or not entries:
-        raise ValueError("Tan 传输服列表为空")
+        raise ApiError("Tan 传输服列表为空（节点暂不可用或请求被限速）", retryable=True)
 
     primary = None
     for entry in entries:
@@ -850,11 +1024,10 @@ def fetch_tan_host_transfer_server(session: requests.Session) -> Dict:
     与进房一样，RakNet 连运营商加速地址（atlas），信令连列表里的 origin + SignalWebPort。
     """
     _tan_status('transfer-server', 'host')
-    resp = session.get(TAN_UPDATE_URL + "/transferserver_obt_new.list", timeout=20, verify=False)
-    resp.raise_for_status()
-    entries = resp.json()
+    resp_entries = _get_json(TAN_UPDATE_URL + "/transferserver_obt_new.list", session)
+    entries = resp_entries.get('list') if isinstance(resp_entries, dict) else resp_entries
     if not isinstance(entries, list) or not entries:
-        raise ValueError("Tan 传输服列表为空")
+        raise ApiError("Tan 传输服列表为空（节点暂不可用或请求被限速）", retryable=True)
 
     speed_hosts = fetch_tan_speed_hosts(session)
     for entry in entries:
@@ -1177,10 +1350,15 @@ class SearchWorker(QThread):
     def run(self):
         try:
             sess = requests.Session()
-            if self.mode == "rental":
-                res = search_rental(self.eid, self.token, self.keyword, sess)
-            else:
-                res = search_lobby(self.eid, self.token, self.keyword, sess)
+
+            def _query():
+                if self.mode == "rental":
+                    return search_rental(self.eid, self.token, self.keyword, sess)
+                return search_lobby(self.eid, self.token, self.keyword, sess)
+
+            # 限速/5xx/超时会先按 Retry-After 或 2s 退避重试一次；
+            # 仍失败才把「被限速」原样报给界面，不再显示成「未找到」。
+            res = _with_retry(_query, retries=1)
             self.finished.emit(res)
         except Exception as e:
             self.error.emit(str(e))
@@ -1287,9 +1465,10 @@ class TanJoinWorker(QThread):
         try:
             session = requests.Session()
             session.verify = False
-            join_info = build_tan_join_info(
-                self.eid, self.token, self.user_name,
-                self.room_id, self.room_pass, session)
+            join_info = _with_retry(
+                lambda: build_tan_join_info(
+                    self.eid, self.token, self.user_name,
+                    self.room_id, self.room_pass, session), retries=1)
             seed_b64, ticket_b64 = tan_signaling_pair(self.token)
             self.finished.emit(join_info, seed_b64, ticket_b64)
         except Exception as e:
@@ -1311,7 +1490,8 @@ class TanSearchWorker(QThread):
         try:
             session = requests.Session()
             session.verify = False
-            self.finished.emit(query_tan_rooms(self.eid, self.keyword, session))
+            self.finished.emit(_with_retry(
+                lambda: query_tan_rooms(self.eid, self.keyword, session), retries=1))
         except Exception as e:
             self.error.emit(str(e))
 
@@ -2624,7 +2804,7 @@ class MainWindow(QMainWindow):
             return
         mode_name = self.cmb_mode.currentText()
         mode = "tan" if mode_name == MODE_TAN else ("rental" if mode_name == MODE_RENTAL else "lobby")
-        self.table.setRowCount(0)
+        # 不先清空表：搜索失败/被限速时保留上一次结果，避免看起来像「突然没房间了」。
         self.btn_search.setEnabled(False)
         self._pending_search_mode = mode_name
         self._set_status(f"正在搜索 {keyword}（{mode_name}）...", "info")
@@ -2647,7 +2827,10 @@ class MainWindow(QMainWindow):
             self._log(f"{mode} 的搜索结果已过期，已忽略")
             return
         if not entities:
-            self._notice("未找到任何房间", "warn")
+            # 只有「业务码 0 + 空列表」才会走到这里，是真的没搜到。
+            self.table.setRowCount(0)
+            self._notice("未找到匹配的房间", "warn")
+            self._log("搜索成功，但没有匹配的房间")
             return
         self._populate_table(entities, mode)
         self._set_status(f"找到 {len(entities)} 个房间", "ok")
@@ -2660,8 +2843,13 @@ class MainWindow(QMainWindow):
         if mode and mode != self.cmb_mode.currentText():
             self._log(f"{mode} 的搜索失败（已切换模式，忽略）：{err}")
             return
-        self._set_status(f"搜索失败：{err}", "error")
-        self._log(f"搜索失败：{err}")
+        text = str(err)
+        limited = ('限速' in text) or ('频繁' in text)
+        if limited:
+            self._set_status(f"{text}（已保留上次搜索结果）", "warn")
+        else:
+            self._set_status(f"搜索失败：{text}", "error")
+        self._log(f"搜索未能完成：{text}")
 
     def _populate_table(self, entities, mode=None):
         if mode is None:

@@ -218,27 +218,143 @@ def http_decrypt(enc: bytes) -> bytes:
     return dec[:len(dec) - pad_len][:-16]
 
 
+class ApiError(ValueError):
+    """接口错误：区分「无结果 / 被限速 / 业务错误 / 网络错误」。"""
+    def __init__(self, message, code=0, retryable=False, retry_after=None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+
+_RATE_HINTS = ('频繁', '过快', '限速', '限流', '稍后', '稍候',
+               'too many', 'rate limit', 'throttl', 'try again later', 'busy')
+
+
+def _resp_message(resp):
+    for key in ('message', 'msg', 'errmsg', 'error', 'err_msg'):
+        value = resp.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+def _resp_code(resp):
+    raw = resp.get('code', 0)
+    if raw is None or raw == '':
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _looks_rate_limited(code, message):
+    if code in (429, 503):
+        return True
+    text = (message or '').lower()
+    return any(hint in text for hint in _RATE_HINTS)
+
+
+def _api_error(action, resp, code=None):
+    code = _resp_code(resp) if code is None else code
+    message = _resp_message(resp)
+    if _looks_rate_limited(code, message):
+        return ApiError(f'{action}被服务器限速：{message or "HTTP %s" % code}，请稍后重试',
+                        code=code, retryable=True)
+    return ApiError(f'{action}失败：{message or "code=%s" % code}（code={code}）', code=code)
+
+
+def _ensure_ok(resp, action):
+    code = _resp_code(resp)
+    if code != 0:
+        raise _api_error(action, resp, code)
+
+
+def _list_from(resp, action, *keys):
+    """code==0 + 空列表 = 真没搜到；code!=0 或限速 message = 报错。"""
+    _ensure_ok(resp, action)
+    result = []
+    for key in keys:
+        if key not in resp:
+            continue
+        value = resp.get(key)
+        if value is None:
+            result = []
+        elif isinstance(value, list):
+            result = [item for item in value if isinstance(item, dict)]
+        else:
+            raise ApiError(f'{action}失败：响应字段 {key} 不是列表')
+        break
+    if not result and _looks_rate_limited(0, _resp_message(resp)):
+        raise _api_error(action, resp, 0)
+    return result
+
+
+def _with_retry(call, retries=1):
+    for attempt in range(retries + 1):
+        try:
+            return call()
+        except ApiError as e:
+            if not e.retryable or attempt >= retries:
+                raise
+            wait = e.retry_after if e.retry_after is not None else 2.0 * (attempt + 1)
+            if wait > 8:
+                raise
+            time.sleep(wait)
+
+
+def _post(session, url, data, headers=None):
+    session.verify = False
+    try:
+        resp = session.post(url, data=data, headers=headers or {}, timeout=30)
+    except requests.Timeout as e:
+        raise ApiError(f'请求超时：{e}', retryable=True)
+    except requests.RequestException as e:
+        raise ApiError(f'网络请求失败：{e}', retryable=True)
+    status = resp.status_code
+    if status == 429 or status >= 500:
+        retry_after = None
+        try:
+            retry_after = float(resp.headers.get('Retry-After'))
+        except (TypeError, ValueError):
+            pass
+        raise ApiError(f'服务器限速/不可用：HTTP {status}，请稍后重试',
+                       code=status, retryable=True, retry_after=retry_after)
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as e:
+        raise ApiError(f'HTTP {status}：{e}', code=status, retryable=status >= 500)
+    return resp
+
+
 def _request_json(url: str, body: str = "", headers: Optional[Dict] = None,
                   session: Optional[requests.Session] = None) -> Dict:
     session = session or _SESSION
-    session.verify = False
-    headers = headers or {}
-    resp = session.post(url, data=body, headers=headers, timeout=30)
-    resp.raise_for_status()
-    return json.loads(resp.text)
+    resp = _post(session, url, body, headers)
+    try:
+        data = resp.json()
+    except ValueError:
+        raise ApiError(f'服务器返回非 JSON（HTTP {resp.status_code}）', retryable=True)
+    if not isinstance(data, dict):
+        raise ApiError('服务器响应格式异常：顶层不是对象')
+    return data
 
 
 def _encrypted_request(url: str, data: Dict,
                        session: Optional[requests.Session] = None) -> Dict:
     session = session or _SESSION
-    session.verify = False
     plain = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
     enc = http_encrypt(plain).hex()
-    resp = session.post(url, data=enc, timeout=30)
-    resp.raise_for_status()
-    dec = http_decrypt(bytes.fromhex(resp.text.strip()))
-    json_str = extract_json(dec.decode(errors='ignore'))
-    return json.loads(json_str)
+    resp = _post(session, url, enc)
+    try:
+        dec = http_decrypt(bytes.fromhex(resp.text.strip()))
+        json_str = extract_json(dec.decode(errors='ignore'))
+        payload = json.loads(json_str)
+    except (ValueError, TypeError) as e:
+        raise ApiError(f'认证响应解析失败：{e}')
+    return payload
 
 
 # ==================== API ====================
@@ -309,7 +425,7 @@ def search_rental(eid: str, token: str, keyword: str, session: requests.Session)
     dy = calc_token("/rental-server/query/search-by-name", body_str, token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, body_str, headers, session)
-    return resp.get('entities', [])
+    return _list_from(resp, "搜索租赁服", 'entities', 'servers', 'list')
 
 
 def enter_rental(eid: str, token: str, server_id: str, pwd: str,
@@ -338,7 +454,7 @@ def search_lobby(eid: str, token: str, keyword: str, session: requests.Session) 
     dy = calc_token("/online-lobby-room/query/search-by-name-v2", body_str, token)
     headers = {'user-id': eid, 'user-token': dy}
     resp = _request_json(url, body_str, headers, session)
-    return resp.get('entities', [])
+    return _list_from(resp, "搜索联机大厅", 'entities', 'rooms', 'list')
 
 
 def enter_lobby_room(eid: str, token: str, room_id: str, pwd: str,
@@ -804,11 +920,13 @@ class MinecraftCLI:
             return
 
         self.log("搜索中...")
-        try:
+        def _query():
             if self.mode == "rental":
-                entities = search_rental(self.entity_id, self.token, kw, self.session)
-            else:
-                entities = search_lobby(self.entity_id, self.token, kw, self.session)
+                return search_rental(self.entity_id, self.token, kw, self.session)
+            return search_lobby(self.entity_id, self.token, kw, self.session)
+        try:
+            # 限速会退避重试一次；仍失败时直接显示「被限速」，不再误报成没搜到。
+            entities = _with_retry(_query, retries=1)
         except Exception as e:
             self.log(f"搜索失败: {e}")
             return
