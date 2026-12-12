@@ -1,6 +1,6 @@
-# NTVector Launcher
+# NTVector-Remastered Launcher
 
-NTVector 客户端（[NTVector-remastered](https://github.com/MapleFeath-LC/NTVector-remastered)）的图形启动器。
+[NTVector-Remastered](https://github.com/MapleFeath-LC/NTVector-Remastered) 客户端（C++ 底层 + Python 3 插件运行时）的图形启动器。
 用网易账号登录、选服/找房、按正确参数拉起 `Program.exe`，并负责本地联机（Tan Lobby）的开房与房间管理。
 
 ## 功能
@@ -28,7 +28,8 @@ py start.py
 
 也可以直接双击 `START_LAUNCHER.bat`（内容就是 `py start.py`）。
 
-`Program.exe` 需要和启动器放在**同一个工作目录**——启动器用相对路径调它，并把 `steve.png`、`model.json` 一起当皮肤参数传过去。
+`Program.exe` 需要和启动器放在**同一个目录**——启动器按自身所在目录解析 `Program.exe`、皮肤和各类现场 JSON，
+不受启动时 `cwd` 影响，因此从快捷方式或任意终端目录启动都能正常工作。
 
 ## 目录说明
 

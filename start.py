@@ -27,9 +27,41 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QThread, Signal, QCoreApplication, QTimer
 from PySide6.QtGui import QFont
 
-# ==================== 本地联机现场文件 ====================
+# ==================== 路径与本地联机现场文件 ====================
+# 启动器依赖的 json / 皮肤 / Program.exe 都在自己所在目录（即部署目录）。
+# 不能用 APP_DIR：从快捷方式、别的目录的终端或计划任务启动时，cwd 可能
+# 不是启动器目录，会读不到 sauth.json、也拉不起 Program.exe。
+if getattr(sys, 'frozen', False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+PROGRAM_EXE = os.path.join(APP_DIR, 'Program.exe')
+
+
+def _app_path(name: str) -> str:
+    return os.path.join(APP_DIR, name)
+
+
 def _host_file(name: str) -> str:
-    return os.path.join(os.getcwd(), name)
+    return _app_path(name)
+
+
+def _write_text_atomic(path: str, text: str):
+    """纯文本现场文件（stop / quit / status）同样先写 .tmp 再替换。"""
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _write_json_atomic(path: str, payload: dict):
+    """先写同目录 .tmp 再 os.replace：C++ 侧每 50ms 轮询这些现场文件，
+    直接覆盖目标文件可能让它读到半截 JSON。"""
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=True, separators=(',', ':'))
+    os.replace(tmp, path)
 
 
 def read_player_targets() -> dict:
@@ -43,9 +75,8 @@ def read_player_targets() -> dict:
 
 def write_player_targets(players: dict):
     try:
-        with open(_host_file('tan_host_players.json'), 'w', encoding='utf-8') as f:
-            json.dump({'players': players}, f, ensure_ascii=True, separators=(',', ':'))
-    except Exception:
+        _write_json_atomic(_host_file('tan_host_players.json'), {'players': players})
+    except OSError:
         pass
 
 
@@ -128,14 +159,14 @@ PROTOCOL = "898"
 # ==================== 工具函数 ====================
 def gen_uuid() -> str:
     try:
-        with open('message.json', 'r') as f:
+        with open(_app_path('message.json'), 'r', encoding='utf-8') as f:
             data = json.load(f)
             seed = data.get('seed')
             if seed and isinstance(seed, str):
                 template = seed[:-4] + 'z' * 4 if len(seed) >= 4 else 'z' * len(seed)
             else:
                 return ''
-    except:
+    except (OSError, ValueError):
         return ''
     raw_hex = uuid.uuid4().hex
     idx = 0
@@ -243,16 +274,18 @@ def _encrypted_request(url: str, data: Dict, session: Optional[requests.Session]
 
 # ==================== API 函数 ====================
 def load_auth() -> Tuple[Dict, str]:
+    tmpl_path = _app_path('auth_template.json')
+    sauth_path = _app_path('sauth.json')
     try:
-        with open('auth_template.json', 'r', encoding='utf-8') as f:
+        with open(tmpl_path, 'r', encoding='utf-8') as f:
             tmpl = json.load(f)
-        with open('sauth.json', 'r', encoding='utf-8') as f:
+        with open(sauth_path, 'r', encoding='utf-8') as f:
             sauth = json.load(f).get('sauth_json')
-        if not sauth:
-            raise ValueError("sauth_json 缺失")
-        return tmpl, sauth
-    except Exception as e:
-        raise ValueError("文件缺失")
+    except (OSError, ValueError) as e:
+        raise ValueError(f"读取登录资料失败（{tmpl_path} / {sauth_path}）：{e}")
+    if not sauth:
+        raise ValueError(f"sauth.json 里缺少 sauth_json（{sauth_path}）")
+    return tmpl, sauth
 
 def do_login(tmpl: Dict, sauth: str) -> Tuple[str, str]:
     ordered = OrderedDict([
@@ -288,7 +321,7 @@ def read_client_auth(max_age: Optional[float] = None):
 
     max_age 给定时，文件超过这么多秒视为过期（None = 不限制）。
     """
-    path = os.path.join(os.getcwd(), 'client_auth.json')
+    path = os.path.join(APP_DIR, 'client_auth.json')
     try:
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)
@@ -408,13 +441,13 @@ def launch_game(tmpl: Dict, user_name: str, eid: str, token: str, server_id: str
     md5 = md5_16(token)
     spawn_token = hex_to_b64(md5)
     cmd = [
-        "Program.exe",
+        PROGRAM_EXE,
         "--EngineVersion", tmpl["engine_version"],
         "--PatchVersion", tmpl["patch_version"],
         "--NeteaseServerID", f"{server_id}:{server_type}",
         "--AuthServerUrl", AUTH_SERVER_URL,
-        "--skin_image_path", "steve.png",
-        "--skin_model_path", "model.json",
+        "--skin_image_path", _app_path("steve.png"),
+        "--skin_model_path", _app_path("model.json"),
         "--ServerIP", host,
         "--ServerPort", str(port),
         "--protocol", PROTOCOL,
@@ -425,7 +458,8 @@ def launch_game(tmpl: Dict, user_name: str, eid: str, token: str, server_id: str
         "--MD5Token", spawn_token,
         "--g79"
     ]
-    return subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
+    return subprocess.Popen(cmd, cwd=APP_DIR,
+                            creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
 
 def _tan_status(stage: str, detail: str) -> None:
     """把本地联机「当前阶段」写到工作目录的 tan_lobby.status。
@@ -433,9 +467,9 @@ def _tan_status(stage: str, detail: str) -> None:
     C++ Program 启动后会覆盖这个文件；这里写的是启动器侧（查房/选服）的失败现场。
     """
     try:
-        with open(os.path.join(os.getcwd(), 'tan_lobby.status'), 'w', encoding='utf-8') as f:
-            f.write(f'stage={stage}\ndetail={detail}\n')
-    except Exception:
+        _write_text_atomic(_app_path('tan_lobby.status'),
+                           f'stage={stage}\ndetail={detail}\n')
+    except OSError:
         pass
 
 
@@ -957,7 +991,7 @@ def build_tan_host_info(eid: str, token: str, player_name: str,
 
 
 # ---------------- 启动器本地配置（实时保存） ----------------
-LAUNCHER_CFG_PATH = os.path.join(os.getcwd(), 'launcher_cfg.json')
+LAUNCHER_CFG_PATH = os.path.join(APP_DIR, 'launcher_cfg.json')
 
 
 def load_launcher_cfg() -> Dict:
@@ -973,10 +1007,12 @@ def save_launcher_cfg(patch: Dict):
     """合并写入；每次控件变化都会调用，文件很小，直接覆盖写。"""
     cfg = load_launcher_cfg()
     cfg.update(patch)
+    tmp = LAUNCHER_CFG_PATH + '.tmp'
     try:
-        with open(LAUNCHER_CFG_PATH, 'w', encoding='utf-8') as f:
+        with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-    except Exception:
+        os.replace(tmp, LAUNCHER_CFG_PATH)
+    except OSError:
         pass
 
 
@@ -987,9 +1023,8 @@ def launch_tan_host(host_info: Dict) -> subprocess.Popen:
     转发到该局域网 Bedrock 服务器，启动器不再参与转服；为空 = 普通模式，
     转服仍由启动器的「转服」面板手动触发。
     """
-    info_path = os.path.join(os.getcwd(), 'tan_host_info.json')
-    with open(info_path, 'w', encoding='utf-8') as f:
-        json.dump(host_info, f, ensure_ascii=True, separators=(',', ':'))
+    info_path = _app_path('tan_host_info.json')
+    _write_json_atomic(info_path, host_info)
     for name in ('tan_host.result', 'tan_host.status', 'tan_host.stop', 'tan_host.transfer',
                  'tan_host.guests', 'tan_host.auto_transfer', 'tan_host.kick',
                  # 玩家连接控制（上次残留的指令不能在新房间里执行）。
@@ -1004,17 +1039,18 @@ def launch_tan_host(host_info: Dict) -> subprocess.Popen:
                  # 避免「关闭桥接模式后又被动走桥接」。
                  'tan_host_bridge.json'):
         try:
-            os.remove(os.path.join(os.getcwd(), name))
+            os.remove(os.path.join(APP_DIR, name))
         except Exception:
             pass
     cmd = [
-        "Program.exe",
+        PROGRAM_EXE,
         "--tan_host",
         "--TanHostInfoFile", info_path,
         "--no-ui",
         "--logger",
     ]
-    return subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
+    return subprocess.Popen(cmd, cwd=APP_DIR,
+                            creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
 
 
 # 本地联机转服插件是内置 C++ 插件：写在 application/Plugins/*.cpp，随 Program 编译。
@@ -1029,16 +1065,15 @@ def launch_tan_game(tmpl: Dict, user_name: str, eid: str, token: str,
     """
     # 候选展开后 JSON 远超 Windows 命令行 32KB 限制（会报「文件名或扩展名太长」），
     # 写到工作目录的固定文件名，用 --TanJoinInfoFile 传给 Program.exe。
-    info_path = os.path.join(os.getcwd(), 'tan_join_info.json')
-    with open(info_path, 'w', encoding='utf-8') as f:
-        json.dump(join_info, f, ensure_ascii=True, separators=(',', ':'))
+    info_path = _app_path('tan_join_info.json')
+    _write_json_atomic(info_path, join_info)
     # 清理上一次的结构化结果，避免进程异常退出时读到旧结果。
     try:
-        os.remove(os.path.join(os.getcwd(), 'tan_lobby.result'))
+        os.remove(os.path.join(APP_DIR, 'tan_lobby.result'))
     except Exception:
         pass
     cmd = [
-        "Program.exe",
+        PROGRAM_EXE,
         "--tan_lobby",
         "--TanJoinInfoFile", info_path,
         "--SignalingSeedB64", seed_b64,
@@ -1046,8 +1081,8 @@ def launch_tan_game(tmpl: Dict, user_name: str, eid: str, token: str,
         "--EngineVersion", tmpl["engine_version"],
         "--PatchVersion", tmpl["patch_version"],
         "--NeteaseServerID", f"{join_info['room_id']}:TanLobby",
-        "--skin_image_path", "steve.png",
-        "--skin_model_path", "model.json",
+        "--skin_image_path", _app_path("steve.png"),
+        "--skin_model_path", _app_path("model.json"),
         "--protocol", PROTOCOL,
         "--NeteaseVersion", GAME_VERSION,
         "--DisplayName", user_name,
@@ -1057,7 +1092,8 @@ def launch_tan_game(tmpl: Dict, user_name: str, eid: str, token: str,
         "--g79",
         "--logger"
     ]
-    return subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
+    return subprocess.Popen(cmd, cwd=APP_DIR,
+                            creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
 
 # ==================== 购买相关 API ====================
 def get_item_detail(eid: str, token: str, res_id: str) -> Dict:
@@ -1540,7 +1576,7 @@ class PlayerTransferDialog(QDialog):
         self.chk_auto.setToolTip(
             "开启后：新玩家进服后自动转服；已在房间的玩家在下一次发出数据包时转服")
         self.chk_auto.setChecked(
-            os.path.exists(os.path.join(os.getcwd(), 'tan_host.auto_transfer')))
+            os.path.exists(os.path.join(APP_DIR, 'tan_host.auto_transfer')))
         self.chk_auto.toggled.connect(self._on_auto_toggled)
         layout.addWidget(self.chk_auto)
 
@@ -1609,7 +1645,7 @@ class PlayerTransferDialog(QDialog):
     def _load_target(default_host, default_port):
         """优先用当前全局目标文件（运行中改过的值），否则用建房时的目标。"""
         try:
-            with open(os.path.join(os.getcwd(), 'tan_host_target.json'),
+            with open(os.path.join(APP_DIR, 'tan_host_target.json'),
                       'r', encoding='utf-8') as f:
                 d = json.load(f)
             host = str(d.get('host') or '')
@@ -1666,7 +1702,7 @@ class PlayerTransferDialog(QDialog):
 
     def _on_auto_toggled(self, checked):
         """自动转服开关：写/删 tan_host.auto_transfer，房主进程据此自动转服。"""
-        path = os.path.join(os.getcwd(), 'tan_host.auto_transfer')
+        path = os.path.join(APP_DIR, 'tan_host.auto_transfer')
         try:
             if checked:
                 with open(path, 'w', encoding='utf-8') as f:
@@ -1713,10 +1749,8 @@ class PlayerTransferDialog(QDialog):
             payload['host'] = host
             payload['port'] = port
         try:
-            with open(os.path.join(os.getcwd(), 'tan_host.transfer'),
-                      'w', encoding='utf-8') as f:
-                json.dump(payload, f, ensure_ascii=True, separators=(',', ':'))
-        except Exception as e:
+            _write_json_atomic(_app_path('tan_host.transfer'), payload)
+        except OSError as e:
             QMessageBox.warning(self, "转服配置", f"下发失败：{e}")
             return
         QMessageBox.information(self, "转服配置", f"已请求转服玩家 {nid}")
@@ -1734,10 +1768,8 @@ class PlayerTransferDialog(QDialog):
         if QMessageBox.question(self, "踢出玩家", f"确定踢出玩家 {nid}？") != QMessageBox.Yes:
             return
         try:
-            with open(os.path.join(os.getcwd(), 'tan_host.kick'),
-                      'w', encoding='utf-8') as f:
-                json.dump({'nid': nid}, f, ensure_ascii=True, separators=(',', ':'))
-        except Exception as e:
+            _write_json_atomic(_app_path('tan_host.kick'), {'nid': nid})
+        except OSError as e:
             QMessageBox.warning(self, "踢出玩家", f"下发失败：{e}")
             return
         QMessageBox.information(self, "踢出玩家", f"已请求踢出玩家 {nid}")
@@ -1748,11 +1780,9 @@ class PlayerTransferDialog(QDialog):
         if not host or any(c.isspace() for c in host):
             return
         try:
-            with open(os.path.join(os.getcwd(), 'tan_host_target.json'),
-                      'w', encoding='utf-8') as f:
-                json.dump({'host': host, 'port': self.spin_global_port.value()},
-                          f, ensure_ascii=True, separators=(',', ':'))
-        except Exception:
+            _write_json_atomic(_app_path('tan_host_target.json'),
+                               {'host': host, 'port': self.spin_global_port.value()})
+        except OSError:
             pass
 
     def _persist_players(self, item=None):
@@ -2247,7 +2277,7 @@ def room_view(ent, mode):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Minecraft 启动器")
+        self.setWindowTitle("NTVector-Remastered 启动器")
         self.setMinimumSize(700, 420)
         self.resize(780, 520)
 
@@ -2800,7 +2830,7 @@ class MainWindow(QMainWindow):
 
     def _read_tan_result(self) -> Optional[Dict]:
         """读 C++ 写出的结构化结果（tan_lobby.result）。"""
-        path = os.path.join(os.getcwd(), 'tan_lobby.result')
+        path = os.path.join(APP_DIR, 'tan_lobby.result')
         if not os.path.exists(path):
             return None
         try:
@@ -2938,7 +2968,7 @@ class MainWindow(QMainWindow):
         self.btn_control.setEnabled(False)
 
     def _read_host_result(self) -> Optional[Dict]:
-        path = os.path.join(os.getcwd(), 'tan_host.result')
+        path = os.path.join(APP_DIR, 'tan_host.result')
         if not os.path.exists(path):
             return None
         try:
@@ -2948,7 +2978,7 @@ class MainWindow(QMainWindow):
             return None
 
     def _read_host_status(self) -> Optional[Dict]:
-        path = os.path.join(os.getcwd(), 'tan_host.status')
+        path = os.path.join(APP_DIR, 'tan_host.status')
         if not os.path.exists(path):
             return None
         try:
@@ -2969,9 +2999,8 @@ class MainWindow(QMainWindow):
         self._set_status("正在关闭本地联机房间...", "info")
         self._log("已请求关闭本地联机房间")
         try:
-            with open(os.path.join(os.getcwd(), 'tan_host.stop'), 'w', encoding='utf-8') as f:
-                f.write('stop')
-        except Exception as e:
+            _write_text_atomic(_app_path('tan_host.stop'), 'stop')
+        except OSError as e:
             self._log(f"写入停止标记失败：{e}")
 
     def _on_transfer_click(self):
@@ -3301,8 +3330,17 @@ class MainWindow(QMainWindow):
         if on_error:
             w.error.connect(on_error, Qt.QueuedConnection)
         self.workers.append(w)
-        w.finished.connect(lambda: self.workers.remove(w))
-        w.error.connect(lambda: self.workers.remove(w))
+
+        # error 之后 Qt 仍可能再发一次 finished：用幂等移除，避免 ValueError
+        # 打在控制台、也避免同一个 worker 被漏掉留在列表里。
+        def _drop(_w=w):
+            try:
+                self.workers.remove(_w)
+            except ValueError:
+                pass
+
+        w.finished.connect(_drop)
+        w.error.connect(_drop)
         w.start()
 
     # ---------- 游戏进程（租赁服 / 联机大厅 / 本地联机加入） ----------
@@ -3353,7 +3391,7 @@ class MainWindow(QMainWindow):
 
     def _clear_client_quit(self):
         try:
-            os.remove(os.path.join(os.getcwd(), 'client.quit'))
+            os.remove(os.path.join(APP_DIR, 'client.quit'))
         except Exception:
             pass
 
@@ -3368,9 +3406,8 @@ class MainWindow(QMainWindow):
             self._reset_game_running()
             return False
         try:
-            with open(os.path.join(os.getcwd(), 'client.quit'), 'w', encoding='utf-8') as f:
-                f.write('quit')
-        except Exception as e:
+            _write_text_atomic(_app_path('client.quit'), 'quit')
+        except OSError as e:
             self._log(f"写入退出标记失败：{e}")
         try:
             proc.wait(timeout=6)
@@ -3421,18 +3458,22 @@ class MainWindow(QMainWindow):
         if self._host_proc is not None and self._host_proc.poll() is None:
             self._host_watch.stop()
             try:
-                with open(os.path.join(os.getcwd(), 'tan_host.stop'), 'w', encoding='utf-8') as f:
-                    f.write('stop')
+                _write_text_atomic(_app_path('tan_host.stop'), 'stop')
                 self._host_proc.wait(timeout=3)
             except Exception:
                 try:
                     self._host_proc.terminate()
                 except Exception:
                     pass
-        for w in self.workers:
-            if w.isRunning():
-                w.quit()
-                w.wait()
+        for w in list(self.workers):
+            if not w.isRunning():
+                continue
+            w.quit()
+            # 登录/查房这类 worker 可能正卡在网络请求里，quit() 不保证立刻返回；
+            # 有界等待后再 terminate，避免关窗口时启动器永远关不掉。
+            if not w.wait(3000):
+                w.terminate()
+                w.wait(1000)
         evt.accept()
         QCoreApplication.quit()
         print("进程已退出")
@@ -3445,7 +3486,12 @@ if __name__ == "__main__":
         print("[启动器] 发现上次客户端回传的凭据（eid=%s…），"
               "仅供参考；本次仍需重新登录"
               % (cached[0][:8],))
+    if not os.path.exists(PROGRAM_EXE):
+        print(f"[启动器] 未找到客户端：{PROGRAM_EXE}"
+              "（启动器与 Program.exe 必须放在同一目录）")
     app = QApplication(sys.argv)
+    app.setApplicationName("NTVector-Remastered Launcher")
+    app.setApplicationDisplayName("NTVector-Remastered 启动器")
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

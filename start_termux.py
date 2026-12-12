@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Minecraft 启动器 - Termux / Android 版
+NTVector-Remastered 启动器 - Termux / Android 版
 - 支持外置存储 (/storage/emulated/0) 自动切换 tsu + /data/media/0 原生路径
 - 清屏式 UI，操作后按回车返回主菜单
 - Program 输出通过 shell 重定向到 program.log，Python 端实时 tail 显示
@@ -742,7 +742,7 @@ class MinecraftCLI:
         mode_txt = "\033[1;35m租赁服\033[0m" if self.mode == "rental" else "\033[1;35m联机大厅\033[0m"
 
         print("\033[1;36m╔" + "═" * 50 + "╗\033[0m")
-        print("\033[1;36m║\033[0m  \033[1mMinecraft 启动器\033[0m" + " " * 31 + "\033[1;36m║\033[0m")
+        print("\033[1;36m║\033[0m  \033[1mNTVector-Remastered 启动器\033[0m" + " " * 22 + "\033[1;36m║\033[0m")
         print("\033[1;36m╚" + "═" * 50 + "╝\033[0m")
         print(f"  玩家: {status}    模式: {mode_txt}    结果: {len(self.results)}")
 
