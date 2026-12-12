@@ -420,7 +420,7 @@ def read_client_auth(max_age: Optional[float] = None):
 
     max_age 给定时，文件超过这么多秒视为过期（None = 不限制）。
     """
-    path = os.path.join(APP_DIR, 'client_auth.json')
+    path = _base_path('client_auth.json')
     try:
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)

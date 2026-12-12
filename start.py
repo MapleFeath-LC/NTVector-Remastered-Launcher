@@ -12,6 +12,7 @@ import datetime
 from typing import Dict, Optional, Tuple
 
 import requests
+from Crypto.Cipher import AES
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
